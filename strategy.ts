@@ -89,6 +89,14 @@ export interface Params {
   holdIfUp: number;
   /** Hold on (no fade/trail/decay/big-sell exit) once the curve's real SOL passes this. */
   rideRqSol: number;
+  /** In ride mode (near graduation): stop loss and trailing stop replace the soft exits. */
+  rideStopLoss: number;
+  rideTrail: number;
+  rideTrailArm: number;
+  /** Ride mode also requires the position to be up at least this much (a real runner). */
+  rideMinUp: number;
+  /** In ride mode, exit when real SOL reserves fall this far below their peak (the curve drains). */
+  rideReserveTrail: number;
   /** Slots to wait after an exit before the same curve may be bought again. */
   cooldown: number;
   /** Most entries per curve over the run. */
@@ -106,50 +114,56 @@ export interface Params {
 }
 
 export const DEFAULT_PARAMS: Params = {
-  window: 40,
+  window: 30,
   minNetSol: 1.5,
   minHalfNetSol: 0.4,
   minBuys: 4,
   minBuyers: 4,
   minHalfUp: 0.03,
-  minPriceUp: 0.08,
-  maxPriceUp: 2.0,
+  minPriceUp: 0.1,
+  maxPriceUp: 3.0,
   nearHigh: 0.93,
   maxBuyerShare: 0.6,
   minRqSol: 3,
   maxRqSol: 80,
-  minAge: 300,
+  minAge: 200,
   buySlipBps: 1500,
   initialSol: 0.05,
-  addSol: 0.25,
+  addSol: 0.2,
   addStep: 0.05,
   addNetSol: 0.5,
   rungs: [
-    [10, 0.8],
-    [30, 1.5],
-    [Number.POSITIVE_INFINITY, 2.5],
+    [10, 0.6],
+    [30, 1.2],
+    [50, 1.5],
+    [Number.POSITIVE_INFINITY, 2.0],
   ],
   minBuySol: 0.01,
-  stopLoss: 0.18,
-  trail: 0.25,
-  trailArm: 0.08,
+  stopLoss: 0.12,
+  trail: 0.12,
+  trailArm: 0.06,
   fadeWindow: 20,
-  fadeNetSol: 0.3,
+  fadeNetSol: 0.2,
   decayWindow: 20,
   decayMinBuys: 1,
   bigSellSol: 5,
   maxHold: 1200,
   holdIfUp: 0.1,
-  rideRqSol: 150,
+  rideRqSol: 40,
+  rideStopLoss: 0.25,
+  rideTrail: 0.35,
+  rideTrailArm: 0.5,
+  rideMinUp: 0.5,
+  rideReserveTrail: 1,
   cooldown: 150,
   maxEntries: 2,
   maxMain: 5,
-  targetCoins: 30,
-  targetFills: 300,
+  targetCoins: 25,
+  targetFills: 220,
   paceSecs: 21600,
   probeSol: 0.01,
-  maxProbes: 2,
-  maxExposureSol: 7,
+  maxProbes: 1,
+  maxExposureSol: 6,
 };
 
 const LAMPORTS = 1e9;
@@ -174,6 +188,8 @@ interface Tape {
 interface Held {
   opened: number;
   peakValue: number;
+  /** Peak real SOL reserves seen while held (for the ride's reserve trail). */
+  peakRqSol: number;
   /** SOL sent in buys for this position (fees included). */
   invested: number;
   /** Total stake this position may reach (set by its reserve rung at entry). */
@@ -352,20 +368,34 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (value > h.peakValue) h.peakValue = value;
+        if (rqSol > h.peakRqSol) h.peakRqSol = rqSol;
         h.lastValue = value;
         let exit = h.exiting;
         const t = tapeOf(mint);
-        const riding = rqSol >= p.rideRqSol;
-        if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && !riding && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && !riding) {
-          const f = flow(t, now, p.fadeWindow);
-          if (f.net < -p.fadeNetSol) exit = true;
-          // Conviction decay: the crowd stopped buying and the price slipped off its peak.
-          if (!exit && f.buys < p.decayMinBuys && value < h.peakValue * 0.97) exit = true;
+        // Graduation ride: deep reserves AND already up big — a genuine runner on the way to
+        // completing. Only a deep stop and a wide trail can end the ride.
+        const riding = rqSol >= p.rideRqSol && value >= cost * (1 + p.rideMinUp);
+        if (riding) {
+          // Graduation ride: the curve is halfway to completing (85 SOL real) and the position
+          // is already up big. Only a deep stop, a wide price trail, and a reserve trail can
+          // end the ride: if real SOL reserves drain 15% below their peak the graduation
+          // thesis is dead — the crowd is leaving, not merely taking a dip. No flow-fade
+          // exit here: lumpy inflow kills rides on noise.
+          if (!exit && value < cost * (1 - p.rideStopLoss)) exit = true;
+          if (!exit && h.peakValue >= cost * (1 + p.rideTrailArm) && value < h.peakValue * (1 - p.rideTrail)) exit = true;
+          if (!exit && rqSol < h.peakRqSol * (1 - p.rideReserveTrail)) exit = true;
+        } else {
+          if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
+          if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
+          if (!exit) {
+            const f = flow(t, now, p.fadeWindow);
+            if (f.net < -p.fadeNetSol) exit = true;
+            // Conviction decay: the crowd stopped buying and the price slipped off its peak.
+            if (!exit && f.buys < p.decayMinBuys && value < h.peakValue * 0.97) exit = true;
+          }
+          if (!exit && bigSell.has(mint)) exit = true;
+          if (!exit && now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) exit = true;
         }
-        if (!exit && !riding && bigSell.has(mint)) exit = true;
-        if (!exit && now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) exit = true;
         if (!exit) continue;
         h.exiting = true;
         if (pendingByMint.has(mint)) {
@@ -426,9 +456,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           const pos = state.positions.get(mint);
           if (pos === undefined) continue;
           if (price < h.lastAddPrice * (1 + p.addStep)) continue;
-          if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS) continue;
+          if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS * 1.1) continue;
           if (flow(t, now, p.window).net < p.addNetSol) continue;
-          if (rqSol > p.maxRqSol) continue;
+          // A riding coin (near graduation) keeps getting adds past the entry reserve cap.
+          if (rqSol > p.maxRqSol && rqSol < p.rideRqSol) continue;
           stake = h.stake;
           want = Math.min(p.addSol, h.stake - h.invested);
         }
@@ -444,6 +475,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           held.set(mint, {
             opened: now,
             peakValue: 0,
+            peakRqSol: rqSol,
             invested: amount,
             stake,
             exiting: false,
